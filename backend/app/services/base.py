@@ -50,14 +50,26 @@ class BaseModuleService:
         ]
         if missing:
             return None, missing
+        problems = self.create_precheck(values)
+        if problems:
+            return None, problems
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
+        self.decorate_entry(entry, values)
         rows.append(entry)
         return entry, []
+
+    def create_precheck(self, values: dict[str, Any]) -> list[str]:
+        """登记前的业务校验钩子：返回问题列表，空列表表示放行。"""
+        return []
+
+    def decorate_entry(self, entry: dict[str, Any], values: dict[str, Any]) -> None:
+        """登记落库前的补充钩子：各模块可在此写入系统字段（如测点依据快照）。"""
+        return None
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)

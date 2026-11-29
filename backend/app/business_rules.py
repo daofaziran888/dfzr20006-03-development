@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -76,6 +77,410 @@ def flow_ventilation_to_gas(vent_id: int) -> dict[str, Any]:
     if vent.get("status") != "已确认":
         return {"ok": False, "message": f"通风方案尚未确认"}
     return {"ok": True, "message": "", "ventilation": vent}
+
+
+# ===========================================================================
+# Cross-module flow 11: 井巷换版 → 通风接续 → 瓦斯测点登记
+# ===========================================================================
+#
+# 井巷设计「发布换版」出具通风接续单（vent_handover），把待生效的巷道方案
+# 切换给通风系统。值班员办理接续单时，该巷道在办（待确认）的通风核定必须
+# 逐笔选择「继续办理」或「退回核定」，接续单才能办结。任一时刻每条巷道只有
+# 一份已接续范围供新测点受理：接续单确认前维持旧范围，确认后切换到新范围，
+# 退回则新范围作废。测点登记时把现行依据（版本+范围+来源）快照在监测记录上，
+# 供后续回查。
+
+HANDOVER_PENDING = "待接续"
+HANDOVER_CONTINUED = "已接续"
+HANDOVER_RETURNED = "已退回"
+
+VENT_DECISION_PENDING = "待处理"
+VENT_DECISION_CONTINUE = "继续办理"
+VENT_DECISION_RETURNED = "已退回"
+
+
+def _parse_length_m(text: Any) -> float | None:
+    """从「210m」「210米」这类文本中解析巷道长度（米）。"""
+    match = re.search(r"(\d+(?:\.\d+)?)", str(text or ""))
+    return float(match.group(1)) if match else None
+
+
+def _roadway_of(plan: dict[str, Any]) -> str:
+    return str(plan.get("巷道标识") or "").strip()
+
+
+def _vent_roadway(vent: dict[str, Any]) -> str:
+    """通风核定所属巷道：优先取冗余字段，缺失时按 shaft_id 回溯方案。"""
+    roadway = str(vent.get("巷道标识") or "").strip()
+    if roadway:
+        return roadway
+    shaft = store.find("shaft_plan", int(vent.get("shaft_id", 0) or 0))
+    return _roadway_of(shaft) if shaft else ""
+
+
+def roadway_keys() -> list[str]:
+    """全部已登记的巷道标识。"""
+    keys = {_roadway_of(row) for row in store.rows("shaft_plan")}
+    keys.discard("")
+    return sorted(keys)
+
+
+def effective_shaft_plan(roadway: str) -> dict[str, Any] | None:
+    """巷道当前现行方案。
+
+    优先取显式标记「现行/已生效」的已确认方案；没有标记时，若已确认且
+    未退出换版流程的方案只有一版，则视其为现行方案。
+    """
+    confirmed = [
+        row for row in store.rows("shaft_plan")
+        if _roadway_of(row) == roadway and row.get("status") == "已确认"
+    ]
+    marked = [row for row in confirmed if row.get("换版状态") in ("现行", "已生效")]
+    if marked:
+        return max(marked, key=lambda row: int(row.get("id", 0)))
+    candidates = [
+        row for row in confirmed
+        if row.get("换版状态") not in ("已替换", "已退回", "换版待接续")
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def handovers_for(roadway: str, *, status: str | None = None) -> list[dict[str, Any]]:
+    rows = [
+        row for row in store.rows("vent_handover")
+        if row.get("巷道标识") == roadway and (status is None or row.get("status") == status)
+    ]
+    return sorted(rows, key=lambda row: int(row.get("id", 0)))
+
+
+def effective_range(roadway: str) -> dict[str, Any] | None:
+    """巷道现行接续范围（新测点受理的唯一依据）。
+
+    有已接续的换版单时以最新一单的新版范围为准，否则以现行方案的范围为准。
+    """
+    continued = handovers_for(roadway, status=HANDOVER_CONTINUED)
+    if continued:
+        latest = continued[-1]
+        return {
+            "range_m": latest.get("new_range_m"),
+            "version": latest.get("new_version"),
+            "source": latest.get("登记编号"),
+        }
+    plan = effective_shaft_plan(roadway)
+    if plan is None:
+        return None
+    return {
+        "range_m": _parse_length_m(plan.get("巷道长度")),
+        "version": plan.get("生效版本"),
+        "source": plan.get("登记编号"),
+    }
+
+
+def publish_shaft_revision(shaft_id: int) -> tuple[dict[str, Any] | None, str]:
+    """井巷设计「发布换版」：出具通风接续单，把待生效方案切换给通风系统。"""
+    plan = store.find("shaft_plan", shaft_id)
+    if plan is None:
+        return None, f"巷道方案 {shaft_id} 不存在或已归档"
+    if plan.get("status") != "已确认":
+        return None, f"方案 {plan.get('登记编号')} 尚未审核确认，不能发布换版"
+    roadway = _roadway_of(plan)
+    if not roadway:
+        return None, "方案未登记巷道标识，无法换版"
+    if plan.get("换版状态") == "换版待接续":
+        return None, f"方案 {plan.get('登记编号')} 已发布换版，接续单待办理"
+
+    current = effective_shaft_plan(roadway)
+    if current is None:
+        return None, f"{roadway} 暂无在用方案，无需换版"
+    if int(current.get("id", 0)) == shaft_id:
+        return None, f"方案 {plan.get('登记编号')} 已是{roadway}现行版本"
+    if handovers_for(roadway, status=HANDOVER_PENDING):
+        return None, f"{roadway} 已存在待接续的换版单，同一巷道同时只能办理一次换版"
+
+    old_range = _parse_length_m(current.get("巷道长度"))
+    new_range = _parse_length_m(plan.get("巷道长度"))
+    if old_range is None or new_range is None:
+        return None, "新旧方案的巷道长度缺失，无法出具接续单"
+
+    # 挂接该巷道在办（待确认）的通风核定，供值班员逐笔决定继续办理或退回
+    inflight = []
+    for vent in store.rows("ventilation"):
+        if vent.get("status") == "待确认" and _vent_roadway(vent) == roadway:
+            vent["巷道标识"] = roadway
+            inflight.append({
+                "vent_id": vent.get("id"),
+                "登记编号": vent.get("登记编号"),
+                "核定范围": vent.get("核定范围"),
+                "采用版本": vent.get("采用版本"),
+                "处理": VENT_DECISION_PENDING,
+                "办理范围": None,
+            })
+
+    rows = store.rows("vent_handover")
+    new_id = max((int(row.get("id", 0)) for row in rows), default=0) + 1
+    handover = {
+        "id": new_id,
+        "巷道标识": roadway,
+        "旧版范围": f"{current.get('生效版本')} / 0-{old_range:g}m",
+        "新版范围": f"{plan.get('生效版本')} / 0-{new_range:g}m",
+        "办理范围": "",
+        "登记编号": f"VHAND-{new_id:04d}",
+        "负责人": "值班员",
+        "生效版本": plan.get("生效版本"),
+        "备注说明": f"由巷道方案 {plan.get('登记编号')} 发布换版出具",
+        "status": HANDOVER_PENDING,
+        "pending": True,
+        "abnormal": False,
+        "mine_id": plan.get("mine_id"),
+        "old_shaft_id": current.get("id"),
+        "new_shaft_id": shaft_id,
+        "old_version": current.get("生效版本"),
+        "new_version": plan.get("生效版本"),
+        "old_range_m": old_range,
+        "new_range_m": new_range,
+        "inflight_vents": inflight,
+        "创建时间": date.today().isoformat(),
+        "办理时间": "",
+    }
+    rows.append(handover)
+    plan["换版状态"] = "换版待接续"
+    message = f"已出具通风接续单 {handover['登记编号']}（{roadway}：0-{old_range:g}m → 0-{new_range:g}m）"
+    if inflight:
+        message += f"，在办核定 {len(inflight)} 笔待值班员逐笔处理"
+    return plan, message
+
+
+def _find_handover_slot(vent_id: int) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """在待接续的换版单中查找该核定占用的槽位。"""
+    for handover in store.rows("vent_handover"):
+        if handover.get("status") != HANDOVER_PENDING:
+            continue
+        for slot in handover.get("inflight_vents", []):
+            if int(slot.get("vent_id", 0)) == vent_id:
+                return handover, slot
+    return None, None
+
+
+def resolve_inflight_verification(vent_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    """换版中断（待接续）期间，已受理核定的继续办理/退回入口。"""
+    vent = store.find("ventilation", vent_id)
+    if vent is None:
+        return None, f"通风方案 {vent_id} 不存在或已归档"
+    handover, slot = _find_handover_slot(vent_id)
+    if handover is None or slot is None:
+        return None, f"核定 {vent.get('登记编号')} 未关联待接续的换版单，无需{action}"
+    if slot.get("处理") != VENT_DECISION_PENDING:
+        return None, f"核定 {vent.get('登记编号')} 已处理为「{slot.get('处理')}」，不可重复办理"
+
+    if action == "继续办理":
+        slot["处理"] = VENT_DECISION_CONTINUE
+        slot["办理范围"] = slot.get("核定范围")
+        vent["办理范围"] = slot.get("核定范围")
+        return vent, (
+            f"核定 {vent.get('登记编号')} 继续办理，"
+            f"按原核定范围 0-{slot.get('核定范围')}m 交接（接续单 {handover.get('登记编号')}）"
+        )
+    if action == "退回核定":
+        slot["处理"] = VENT_DECISION_RETURNED
+        vent["status"] = "已撤回"
+        vent["pending"] = False
+        vent["abnormal"] = True
+        return vent, (
+            f"核定 {vent.get('登记编号')} 已退回，"
+            f"待换版办结后按新版范围重新核定（接续单 {handover.get('登记编号')}）"
+        )
+    return None, f"动作「{action}」不属于在办核定可执行范围"
+
+
+def settle_handover(handover_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    """值班员办结接续单：办理接续（新范围生效）或退回换版（维持旧范围）。"""
+    handover = store.find("vent_handover", handover_id)
+    if handover is None:
+        return None, f"通风接续单 {handover_id} 不存在或已归档"
+    if action not in ("办理接续", "退回换版"):
+        return None, f"动作「{action}」不属于vent_handover可执行范围"
+    if handover.get("status") != HANDOVER_PENDING:
+        return None, f"接续单 {handover.get('登记编号')} 已办结（{handover.get('status')}）"
+
+    unresolved = [
+        slot.get("登记编号") for slot in handover.get("inflight_vents", [])
+        if slot.get("处理") == VENT_DECISION_PENDING
+    ]
+    if unresolved:
+        return None, (
+            f"在办核定 {'、'.join(str(no) for no in unresolved)} 尚未处理，"
+            "请先逐笔选择继续办理或退回核定"
+        )
+
+    roadway = str(handover.get("巷道标识") or "")
+    new_plan = store.find("shaft_plan", int(handover.get("new_shaft_id", 0) or 0))
+    old_plan = store.find("shaft_plan", int(handover.get("old_shaft_id", 0) or 0))
+    handover["办理时间"] = date.today().isoformat()
+    handover["pending"] = False
+
+    if action == "办理接续":
+        handover["status"] = HANDOVER_CONTINUED
+        handover["办理范围"] = str(handover.get("新版范围") or "")
+        if new_plan is not None:
+            new_plan["换版状态"] = "已生效"
+        if old_plan is not None:
+            old_plan["换版状态"] = "已替换"
+        return handover, (
+            f"接续单 {handover.get('登记编号')} 已接续，{roadway} 现行范围切换为 "
+            f"0-{handover.get('new_range_m'):g}m（{handover.get('new_version')}），"
+            "新测点按此范围受理"
+        )
+
+    handover["status"] = HANDOVER_RETURNED
+    handover["abnormal"] = True
+    handover["办理范围"] = str(handover.get("旧版范围") or "")
+    if new_plan is not None:
+        new_plan["换版状态"] = "已退回"
+    return handover, (
+        f"接续单 {handover.get('登记编号')} 已退回，{roadway} 维持现行范围 "
+        f"0-{handover.get('old_range_m'):g}m（{handover.get('old_version')}）"
+    )
+
+
+def ventilation_confirm_gate(vent: dict[str, Any]) -> str | None:
+    """核定通风前的换版门禁：返回阻止原因，None 表示放行。"""
+    if vent.get("status") == "已撤回":
+        return f"核定 {vent.get('登记编号')} 已退回，不可确认"
+    handover, slot = _find_handover_slot(int(vent.get("id", 0)))
+    if slot is not None and slot.get("处理") == VENT_DECISION_PENDING:
+        return (
+            f"接续单 {handover.get('登记编号')} 待办理，核定 {vent.get('登记编号')} "
+            "需先在换版单中选择继续办理或退回核定"
+        )
+    return None
+
+
+def land_verification_result(vent: dict[str, Any]) -> None:
+    """核定通风确认后，按接续单实际办理范围交接，落入测点登记清单依据。"""
+    handed_range = vent.get("办理范围", vent.get("核定范围"))
+    vent["交接范围"] = handed_range
+    vent["交接时间"] = date.today().isoformat()
+
+
+def match_roadway(location: str) -> str | None:
+    """从监测位置文本中匹配巷道标识（取最长匹配，避免子串误判）。"""
+    matches = [key for key in roadway_keys() if key in location]
+    if not matches:
+        return None
+    return max(matches, key=len)
+
+
+def parse_chainage(location: str) -> float | None:
+    """从监测位置文本中解析点位里程，如「西山-主运输巷-230m」。"""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(?:m|米)", str(location or ""))
+    return float(match.group(1)) if match else None
+
+
+def check_gas_point(location: str) -> tuple[bool, str, dict[str, Any] | None]:
+    """新测点登记校验：只能落在巷道现行接续范围内。
+
+    返回 (是否可登记, 原因, 依据快照)。未命中版本化巷道的位置不做强校验。
+    """
+    text = str(location or "").strip()
+    roadway = match_roadway(text)
+    if roadway is None:
+        return True, "", None
+    chainage = parse_chainage(text)
+    if chainage is None:
+        return False, f"监测位置「{text}」未标注点位里程，无法核对{roadway}的现行接续范围", None
+    effective = effective_range(roadway)
+    if effective is None or effective.get("range_m") is None:
+        return False, f"{roadway} 暂无现行方案范围，不能登记测点", None
+    if chainage > float(effective["range_m"]):
+        pending = handovers_for(roadway, status=HANDOVER_PENDING)
+        hint = ""
+        if pending:
+            hint = (
+                f"；新版 0-{pending[-1].get('new_range_m'):g}m 待接续确认，"
+                "未确认的半套范围不能用于新测点"
+            )
+        return False, (
+            f"点位 {chainage:g}m 超出{roadway}现行接续范围 0-{effective['range_m']:g}m"
+            f"（采用版本 {effective['version']}）{hint}"
+        ), None
+    basis = {
+        "巷道标识": roadway,
+        "点位里程": chainage,
+        "依据版本": effective["version"],
+        "依据范围": effective["range_m"],
+        "依据来源": effective["source"],
+    }
+    return True, "", basis
+
+
+def gas_point_registry() -> list[dict[str, Any]]:
+    """瓦斯监测测点登记清单：每条巷道的现行受理范围、核定依据与已登记测点。"""
+    registry: list[dict[str, Any]] = []
+    for roadway in roadway_keys():
+        effective = effective_range(roadway)
+        vents = [
+            {
+                "id": vent.get("id"),
+                "登记编号": vent.get("登记编号"),
+                "核定范围": vent.get("核定范围"),
+                "采用版本": vent.get("采用版本"),
+                "交接范围": vent.get("交接范围", vent.get("办理范围")),
+            }
+            for vent in store.rows("ventilation")
+            if _vent_roadway(vent) == roadway and vent.get("status") == "已确认"
+        ]
+        points = [
+            {
+                "id": row.get("id"),
+                "监测位置": row.get("监测位置"),
+                "点位里程": row.get("点位里程"),
+                "依据版本": row.get("依据版本"),
+                "依据范围": row.get("依据范围"),
+                "依据来源": row.get("依据来源"),
+                "status": row.get("status"),
+            }
+            for row in store.rows("gas_monitor")
+            if row.get("巷道标识") == roadway
+        ]
+        registry.append({
+            "巷道标识": roadway,
+            "现行范围": effective,
+            "待接续": bool(handovers_for(roadway, status=HANDOVER_PENDING)),
+            "核定依据": vents,
+            "已登记测点": points,
+        })
+    return registry
+
+
+def gas_point_basis(gas_id: int) -> dict[str, Any]:
+    """回查测点登记时采用的巷道版本与覆盖范围，并对照现行范围。"""
+    gas = store.find("gas_monitor", gas_id)
+    if gas is None:
+        return {"ok": False, "message": f"监测记录 {gas_id} 不存在"}
+    roadway = str(gas.get("巷道标识") or "").strip()
+    registered = {
+        "监测位置": gas.get("监测位置"),
+        "巷道标识": roadway or None,
+        "点位里程": gas.get("点位里程"),
+        "依据版本": gas.get("依据版本"),
+        "依据范围": gas.get("依据范围"),
+        "依据来源": gas.get("依据来源"),
+    }
+    if not roadway:
+        return {"ok": True, "登记依据": registered, "现行范围": None, "在现行范围内": None}
+    effective = effective_range(roadway)
+    chainage = gas.get("点位里程")
+    within = None
+    if effective and chainage is not None and effective.get("range_m") is not None:
+        within = float(chainage) <= float(effective["range_m"])
+    return {
+        "ok": True,
+        "登记依据": registered,
+        "现行范围": effective,
+        "在现行范围内": within,
+    }
 
 
 # ===========================================================================
@@ -561,14 +966,14 @@ PERSONA_MODULES = {
         "accident_log", "supply_chain",
     ],
     "技术专家组": [
-        "shaft_plan", "ventilation", "equip_inspect", "closure_audit",
+        "shaft_plan", "ventilation", "vent_handover", "equip_inspect", "closure_audit",
     ],
 }
 
 PERSONA_DESC = {
     "安监员": "负责矿山登记、瓦斯监测、巡检计划与记录、隐患排查整改、安全培训和环境影响评估",
     "矿长": "负责证照管理、应急预案、演练记录、班前会管理、事故上报和物资供应审批",
-    "技术专家组": "负责井巷设计审核、通风系统核定、设备检测和闭坑审查",
+    "技术专家组": "负责井巷设计审核、通风系统核定、通风接续办理、设备检测和闭坑审查",
 }
 
 

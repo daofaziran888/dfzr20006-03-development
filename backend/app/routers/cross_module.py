@@ -36,6 +36,42 @@ def ventilation_to_gas(vent_id: int) -> dict:
     return br.flow_ventilation_to_gas(vent_id)
 
 
+# ---- Flow 11: 井巷换版 → 通风接续 → 瓦斯测点登记 ----
+
+@router.get("/roadway-range")
+def roadway_range(roadway: str = Query(..., description="巷道标识")) -> dict:
+    """查询巷道现行接续范围（新测点受理的唯一依据）。"""
+    effective = br.effective_range(roadway)
+    if effective is None:
+        return {"ok": False, "message": f"{roadway} 暂无现行方案范围", "roadway": roadway}
+    return {
+        "ok": True,
+        "roadway": roadway,
+        "现行范围": effective,
+        "待接续": bool(br.handovers_for(roadway, status=br.HANDOVER_PENDING)),
+    }
+
+
+@router.get("/gas-point-check")
+def gas_point_check(location: str = Query(..., description="监测位置，如 西山-主运输巷-230m")) -> dict:
+    """新测点登记预检：判断点位是否落在巷道现行接续范围内。"""
+    ok, reason, basis = br.check_gas_point(location)
+    return {"ok": ok, "message": reason, "basis": basis}
+
+
+@router.get("/gas-point-registry")
+def gas_point_registry() -> dict:
+    """瓦斯监测测点登记清单：各巷道现行受理范围、核定依据与已登记测点。"""
+    items = br.gas_point_registry()
+    return {"count": len(items), "items": items}
+
+
+@router.get("/gas-point-basis/{gas_id}")
+def gas_point_basis(gas_id: int) -> dict:
+    """回查测点登记时采用的巷道版本与覆盖范围，并对照现行范围。"""
+    return br.gas_point_basis(gas_id)
+
+
 # ---- Flow 3: 瓦斯监测 → 巡检计划 → 巡检记录 ----
 
 @router.get("/gas-thresholds")

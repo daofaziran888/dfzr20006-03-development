@@ -6,6 +6,7 @@ from app.services.mine_register import MineRegisterService
 from app.services.license_mgr import LicenseMgrService
 from app.services.shaft_plan import ShaftPlanService
 from app.services.ventilation import VentilationService
+from app.services.vent_handover import VentHandoverService
 from app.services.gas_monitor import GasMonitorService
 from app.services.inspect_plan import InspectPlanService
 from app.services.inspect_log import InspectLogService
@@ -26,6 +27,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "license_mgr": LicenseMgrService(),
     "shaft_plan": ShaftPlanService(),
     "ventilation": VentilationService(),
+    "vent_handover": VentHandoverService(),
     "gas_monitor": GasMonitorService(),
     "inspect_plan": InspectPlanService(),
     "inspect_log": InspectLogService(),

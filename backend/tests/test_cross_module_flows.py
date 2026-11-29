@@ -113,6 +113,205 @@ class TestFlow2ShaftToVentilationToGas:
 
 
 # ===========================================================================
+# Flow 11: 井巷换版 → 通风接续 → 瓦斯测点登记
+# ===========================================================================
+
+class TestFlow11ShaftRevisionHandover:
+    """井巷换版 → 通风接续 → 瓦斯测点登记 链。
+
+    场景：主运输巷旧版 210m 有一笔通风核定在办理（VENT-0005 待确认），
+    新版延长到 250m（SHAF-0004 已确认）。设计员发布换版出具接续单，
+    值班员办结前 230m 测点不能登记，接续后才能受理。
+    """
+
+    def _publish(self):
+        from app.services.shaft_plan import ShaftPlanService
+        return ShaftPlanService().run_action(4, "发布换版")
+
+    def test_publish_revision_issues_handover_with_inflight(self):
+        """发布换版出具接续单，并挂接在办（待确认）的旧段核定。"""
+        _reload_store()
+        entry, msg = self._publish()
+        assert entry is not None
+        assert entry["换版状态"] == "换版待接续"
+        handovers = store.rows("vent_handover")
+        assert len(handovers) == 1
+        handover = handovers[0]
+        assert handover["status"] == "待接续"
+        assert handover["巷道标识"] == "西山-主运输巷"
+        assert handover["old_range_m"] == 210
+        assert handover["new_range_m"] == 250
+        assert handover["old_version"] == "v3.0"
+        assert handover["new_version"] == "v4.0"
+        assert [slot["vent_id"] for slot in handover["inflight_vents"]] == [5]
+        assert handover["inflight_vents"][0]["处理"] == "待处理"
+        # 换版待接续期间，现行范围仍是旧版 210m
+        effective = br.effective_range("西山-主运输巷")
+        assert effective["range_m"] == 210
+        assert effective["version"] == "v3.0"
+
+    def test_duplicate_publish_blocked(self):
+        """同一巷道同时只能办理一次换版。"""
+        _reload_store()
+        entry, _ = self._publish()
+        assert entry is not None
+        entry2, msg2 = self._publish()
+        assert entry2 is None
+        assert "已发布换版" in msg2 or "只能办理一次" in msg2
+        assert len(store.rows("vent_handover")) == 1
+
+    def test_publish_requires_confirmed_plan(self):
+        """未审核确认的方案不能发布换版。"""
+        _reload_store()
+        from app.services.shaft_plan import ShaftPlanService
+        entry, msg = ShaftPlanService().run_action(3, "发布换版")  # 草稿
+        assert entry is None
+        assert "尚未审核确认" in msg
+
+    def test_point_230_blocked_before_settle(self):
+        """延长方案与在办旧核定同时提交时，230m 点位当下不能登记。"""
+        _reload_store()
+        self._publish()
+        ok, reason, basis = br.check_gas_point("西山-主运输巷-230m")
+        assert ok is False
+        assert "0-210m" in reason
+        assert "待接续" in reason  # 未确认的半套范围不能用于新测点
+        # 通过瓦斯监测登记同样被拒
+        from app.services.gas_monitor import GasMonitorService
+        entry, problems = GasMonitorService().create_entry({
+            "监测位置": "西山-主运输巷-230m", "瓦斯浓度": "0.5%", "一氧化碳": "9",
+        })
+        assert entry is None
+        assert any("0-210m" in problem for problem in problems)
+
+    def test_unresolved_inflight_blocks_settle(self):
+        """在办核定未逐笔处理前，接续单不能办结。"""
+        _reload_store()
+        self._publish()
+        from app.services.vent_handover import VentHandoverService
+        entry, msg = VentHandoverService().run_action(1, "办理接续")
+        assert entry is None
+        assert "VENT-0005" in msg
+        assert "继续办理或退回" in msg
+
+    def test_inflight_verification_blocked_until_resolved(self):
+        """换版待接续期间，在办核定不能直接确认。"""
+        _reload_store()
+        self._publish()
+        from app.services.ventilation import VentilationService
+        entry, msg = VentilationService().run_action(5, "核定通风")
+        assert entry is None
+        assert "继续办理或退回" in msg
+
+    def test_full_handover_flow_then_point_230_accepted(self):
+        """继续办理旧核定并办结接续后，230m 可登记，旧点范围可回查。"""
+        _reload_store()
+        from app.services.gas_monitor import GasMonitorService
+        from app.services.vent_handover import VentHandoverService
+        from app.services.ventilation import VentilationService
+
+        self._publish()
+        # 值班员对在办核定选择继续办理（按原 210m 范围交接）
+        vent, msg = VentilationService().run_action(5, "继续办理")
+        assert vent is not None
+        assert vent["status"] == "待确认"
+        assert vent["办理范围"] == 210
+        # 办结接续单：现行范围切换到 250m
+        handover, msg = VentHandoverService().run_action(1, "办理接续")
+        assert handover is not None
+        assert handover["status"] == "已接续"
+        assert handover["办理范围"] == "v4.0 / 0-250m"
+        # 只能有一份已接续范围
+        effective = br.effective_range("西山-主运输巷")
+        assert effective["range_m"] == 250
+        assert effective["version"] == "v4.0"
+        # 230m 点位现在可以登记，依据快照为新版范围
+        entry, problems = GasMonitorService().create_entry({
+            "监测位置": "西山-主运输巷-230m", "瓦斯浓度": "0.5%", "一氧化碳": "9",
+        })
+        assert entry is not None, problems
+        assert entry["依据版本"] == "v4.0"
+        assert entry["依据范围"] == 250
+        assert entry["依据来源"] == "VHAND-0001"
+        # 继续办理的核定可按原范围确认，结果落入测点登记清单
+        vent, msg = VentilationService().run_action(5, "核定通风")
+        assert vent is not None
+        assert vent["status"] == "已确认"
+        assert vent["交接范围"] == 210
+        registry = br.gas_point_registry()
+        item = next(row for row in registry if row["巷道标识"] == "西山-主运输巷")
+        assert item["现行范围"]["range_m"] == 250
+        assert any(v["登记编号"] == "VENT-0005" for v in item["核定依据"])
+        assert any(p["点位里程"] == 230 for p in item["已登记测点"])
+        # 回查旧点位（150m）对应的范围：仍是登记时的旧版依据
+        old_basis = br.gas_point_basis(6)
+        assert old_basis["ok"] is True
+        assert old_basis["登记依据"]["依据版本"] == "v3.0"
+        assert old_basis["登记依据"]["依据范围"] == 210
+        assert old_basis["现行范围"]["range_m"] == 250
+        assert old_basis["在现行范围内"] is True
+        # 新点位的依据是新版范围
+        new_basis = br.gas_point_basis(entry["id"])
+        assert new_basis["登记依据"]["依据版本"] == "v4.0"
+        assert new_basis["登记依据"]["依据范围"] == 250
+
+    def test_return_paths_keep_old_range(self):
+        """退回核定+退回换版后，新版 250m 不生效，230m 仍不可登记。"""
+        _reload_store()
+        from app.services.gas_monitor import GasMonitorService
+        from app.services.vent_handover import VentHandoverService
+        from app.services.ventilation import VentilationService
+
+        self._publish()
+        vent, msg = VentilationService().run_action(5, "退回核定")
+        assert vent is not None
+        assert vent["status"] == "已撤回"
+        handover, msg = VentHandoverService().run_action(1, "退回换版")
+        assert handover is not None
+        assert handover["status"] == "已退回"
+        # 现行范围维持旧版 210m
+        effective = br.effective_range("西山-主运输巷")
+        assert effective["range_m"] == 210
+        assert effective["version"] == "v3.0"
+        ok, reason, _ = br.check_gas_point("西山-主运输巷-230m")
+        assert ok is False
+        # 已退回的核定不可再确认
+        vent, msg = VentilationService().run_action(5, "核定通风")
+        assert vent is None
+        assert "已退回" in msg
+        # 旧段 150m 仍在现行范围内，可正常登记
+        entry, problems = GasMonitorService().create_entry({
+            "监测位置": "西山-主运输巷-150m", "瓦斯浓度": "0.4%", "一氧化碳": "8",
+        })
+        assert entry is not None, problems
+        assert entry["依据版本"] == "v3.0"
+
+    def test_handover_manual_create_rejected(self):
+        """接续单只能由发布换版出具，不接受手工登记。"""
+        _reload_store()
+        from app.services.vent_handover import VentHandoverService
+        entry, problems = VentHandoverService().create_entry({
+            "巷道标识": "西山-主运输巷", "旧版范围": "v3.0 / 0-210m", "新版范围": "v4.0 / 0-250m",
+        })
+        assert entry is None
+        assert any("发布换版" in problem for problem in problems)
+
+    def test_point_without_chainage_rejected(self):
+        """命中版本化巷道但未标注里程的测点不能登记。"""
+        _reload_store()
+        ok, reason, _ = br.check_gas_point("西山-主运输巷")
+        assert ok is False
+        assert "里程" in reason
+
+    def test_unversioned_location_passes(self):
+        """未命中版本化巷道的位置不做范围强校验。"""
+        _reload_store()
+        ok, _, basis = br.check_gas_point("西山-7#运输巷")
+        assert ok is True
+        assert basis is None
+
+
+# ===========================================================================
 # Flow 3: 瓦斯监测 → 巡检计划 → 巡检记录
 # ===========================================================================
 
@@ -469,9 +668,10 @@ class TestPersonaAccess:
         modules = br.persona_modules("技术专家组")
         assert "shaft_plan" in modules
         assert "ventilation" in modules
+        assert "vent_handover" in modules
         assert "equip_inspect" in modules
         assert "closure_audit" in modules
-        assert len(modules) == 4
+        assert len(modules) == 5
 
     def test_persona_access_check(self):
         """准入规则检查。"""
@@ -483,16 +683,17 @@ class TestPersonaAccess:
         assert br.check_persona_access("技术专家组", "foreman_shift") is False
 
     def test_total_modules_covered(self):
-        """所有18个模块都有归属。"""
+        """所有19个模块都有归属。"""
         semua = set(
             br.persona_modules("安监员")
             + br.persona_modules("矿长")
             + br.persona_modules("技术专家组")
         )
-        assert len(semua) == 18  # 全部18个模块被覆盖
+        assert len(semua) == 19  # 全部19个模块被覆盖
         assert "mine_register" in semua
         assert "supply_chain" in semua
         assert "closure_audit" in semua
+        assert "vent_handover" in semua
 
     def test_no_overlap_between_personas(self):
         """三个岗位无模块重叠。"""
